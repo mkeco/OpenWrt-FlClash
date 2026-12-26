@@ -1,4 +1,11 @@
 #!/bin/sh
+# Mirror bundled 1:1 FlClash Web UI to /etc/nikki/run/ui for standalone :9090/ui/ access
+if [ -d /www/luci-static/resources/flclash-ui ] && [ -d /etc/nikki/run ]; then
+	rm -rf /etc/nikki/run/ui
+	mkdir -p /etc/nikki/run/ui
+	cp -a /www/luci-static/resources/flclash-ui/. /etc/nikki/run/ui/
+fi
+
 # First-install sensible defaults for OpenWrt-FlClash (only runs when nikki still has factory placeholder URL).
 # Never clobbers an already configured router.
 
