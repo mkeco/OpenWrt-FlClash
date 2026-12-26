@@ -1,0 +1,119 @@
+name: Build & Release OpenWrt-FlClash
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'upstream.env'
+      - 'packages/**'
+      - 'webui/**'
+      - 'scripts/install.sh'
+      - '.github/workflows/build-release.yml'
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-webui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: webui/package-lock.json
+      - name: Build 1:1 FlClash Web UI
+        working-directory: webui
+        run: npm ci && npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flclash-webui-dist
+          path: webui/dist
+
+  build-packages:
+    needs: build-webui
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - aarch64_generic
+          - x86_64
+        branch:
+          - openwrt-24.10
+          - openwrt-25.12
+    steps:
+      - name: Checkout OpenWrt-FlClash
+        uses: actions/checkout@v4
+
+      - name: Load upstream versions
+        run: |
+          source upstream.env
+          echo "NIKKI_REPO=$NIKKI_REPO" >> "$GITHUB_ENV"
+          echo "NIKKI_VERSION=$NIKKI_VERSION" >> "$GITHUB_ENV"
+
+      - name: Download built FlClash Web UI
+        uses: actions/download-artifact@v4
+        with:
+          name: flclash-webui-dist
+          path: packages/luci-app-flclash/htdocs/luci-static/resources/flclash-ui
+
+      - name: Assemble combined feed (upstream headless nikki + concord-core + luci-app-flclash)
+        run: |
+          git clone --depth 1 --branch "$NIKKI_VERSION" "https://github.com/${NIKKI_REPO}.git" upstream-nikki \
+            || git clone --depth 1 "https://github.com/${NIKKI_REPO}.git" upstream-nikki
+          mkdir -p "${{ github.workspace }}/feed"
+          cp -a upstream-nikki/nikki "${{ github.workspace }}/feed/"
+          cp -a packages/concord-core "${{ github.workspace }}/feed/"
+          cp -a packages/luci-app-flclash "${{ github.workspace }}/feed/"
+
+      - name: Compile OpenWrt packages with official SDK
+        uses: openwrt/gh-action-sdk@main
+        env:
+          ARCH: ${{ matrix.arch }}-${{ matrix.branch }}
+          FEED_DIR: ${{ github.workspace }}/feed
+          FEEDNAME: flclash
+          PACKAGES: concord-core nikki luci-app-flclash
+          INDEX: 1
+          NO_REFRESH_CHECK: true
+          NO_SHFMT_CHECK: true
+
+      - name: Upload compiled packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-flclash_${{ matrix.arch }}-${{ matrix.branch }}
+          path: bin/packages/${{ matrix.arch }}/flclash
+
+  release:
+    needs: build-packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+      - name: Package release tarballs
+        id: pkg
+        run: |
+          source upstream.env
+          TAG="v$(date -u +%Y.%m.%d)-${CONCORD_FILE_VER}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "title=OpenWrt-FlClash ${TAG} (Concord ${CONCORD_TAG} + Nikki ${NIKKI_VERSION})" >> "$GITHUB_OUTPUT"
+          mkdir -p dist-releases
+          for dir in release-artifacts/openwrt-flclash_*; do
+            name="$(basename "$dir")"
+            tar -C "$dir" -czf "dist-releases/${name}.tar.gz" .
+          done
+          cp scripts/install.sh dist-releases/install.sh
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.pkg.outputs.tag }}
+          name: ${{ steps.pkg.outputs.title }}
+          generate_release_notes: true
+          files: |
+            dist-releases/*.tar.gz
+            dist-releases/install.sh

@@ -1,0 +1,52 @@
+#!/bin/sh
+# POSIX compatibility shim allowing upstream OpenWrt-nikki (unchanged) to drive
+# the Rust-based Concord core seamlessly via /usr/bin/mihomo.
+
+CONCORD_BIN="/usr/libexec/concord"
+
+# Version query (compatible with luci.nikki: `mihomo -v | grep Mihomo | cut -d " " -f 3`)
+if [ "$1" = "-v" ] || [ "$1" = "--version" ]; then
+	VER="$("$CONCORD_BIN" --version 2>/dev/null | head -n 1 | tr -d '\r\n')"
+	[ -n "$VER" ] || VER="unknown"
+	printf 'Mihomo Concord v%s (Rust Core)\n' "$VER"
+	exit 0
+fi
+
+RUN_DIR="/etc/nikki/run"
+CONFIG_FILE=""
+TEST_MODE=0
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-d)
+			RUN_DIR="$2"
+			shift 2
+			;;
+		-f|-c|--config)
+			CONFIG_FILE="$2"
+			shift 2
+			;;
+		-t)
+			TEST_MODE=1
+			shift
+			;;
+		*)
+			shift
+			;;
+	esac
+done
+
+[ -n "$CONFIG_FILE" ] || CONFIG_FILE="$RUN_DIR/config.yaml"
+
+# Concord expects GeoSite.dat (case-sensitive on Linux) and refuses symlinks;
+# create a hardlink (fallback to copy) from geosite.dat if needed.
+if [ -f "$RUN_DIR/geosite.dat" ] && [ ! -f "$RUN_DIR/GeoSite.dat" ]; then
+	ln "$RUN_DIR/geosite.dat" "$RUN_DIR/GeoSite.dat" 2>/dev/null \
+		|| cp -f "$RUN_DIR/geosite.dat" "$RUN_DIR/GeoSite.dat" 2>/dev/null || true
+fi
+
+if [ "$TEST_MODE" = "1" ]; then
+	exec "$CONCORD_BIN" -t -c "$CONFIG_FILE"
+fi
+
+exec "$CONCORD_BIN" run -d "$RUN_DIR" -c "$CONFIG_FILE"

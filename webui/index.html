@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN" data-accent="vermilion" data-style="vivid">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      var q = new URLSearchParams(location.search);
+      var s = q.get('theme') || localStorage.getItem('flclash-color-scheme');
+      document.querySelector('meta[name="color-scheme"]').content = s || 'light dark';
+      var a = q.get('accent') || localStorage.getItem('flclash-accent');
+      if (a) document.documentElement.dataset.accent = a;
+      var st = q.get('style') || localStorage.getItem('flclash-style');
+      if (st) document.documentElement.dataset.style = st;
+    } catch (e) {}
+  </script>
+  <title>FlClash · OpenWrt</title>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

@@ -1,0 +1,434 @@
+#!/usr/bin/ucode
+
+'use strict';
+
+import { access, open, popen, readfile, stat } from 'fs';
+import { cursor } from 'uci';
+import { connect } from 'ubus';
+
+function read_cmd(cmd) {
+	const p = popen(cmd);
+	if (!p) return '';
+	const out = trim(p.read('all') ?? '');
+	p.close();
+	return out;
+}
+
+function get_core_pid() {
+	let pid = read_cmd('pidof concord 2>/dev/null | awk "{print \\$1}"');
+	if (pid != '') return { pid: int(pid), bin: 'concord' };
+	pid = read_cmd('pidof mihomo 2>/dev/null | awk "{print \\$1}"');
+	if (pid != '') return { pid: int(pid), bin: 'mihomo' };
+	return { pid: 0, bin: '' };
+}
+
+function get_core_rss_kb(pid) {
+	if (!pid) return 0;
+	const text = readfile(`/proc/${pid}/status`);
+	if (!text) return 0;
+	const m = match(text, /VmRSS:\s+(\d+)\s+kB/);
+	return m ? int(m[1]) : 0;
+}
+
+function get_core_uptime_sec(pid) {
+	if (!pid) return 0;
+	const st = stat(`/proc/${pid}`);
+	if (!st || !st.mtime) return 0;
+	const now = time();
+	const diff = now - st.mtime;
+	return diff > 0 ? diff : 0;
+}
+
+function get_sys_memory_kb() {
+	const text = readfile('/proc/meminfo') ?? '';
+	const t = match(text, /MemTotal:\s+(\d+)\s+kB/);
+	const a = match(text, /MemAvailable:\s+(\d+)\s+kB/);
+	const total = t ? int(t[1]) : 0;
+	const avail = a ? int(a[1]) : 0;
+	return { total_kb: total, avail_kb: avail, used_kb: total > avail ? total - avail : 0 };
+}
+
+function parse_port(addr, fallback) {
+	if (!addr) return fallback;
+	const idx = rindex(addr, ':');
+	if (idx < 0) return fallback;
+	const p = int(substr(addr, idx + 1));
+	return p > 0 ? p : fallback;
+}
+
+function get_core_version() {
+	const out = read_cmd('/usr/bin/mihomo -v 2>/dev/null');
+	if (index(out, 'Concord') >= 0) {
+		const m = match(out, /v([0-9A-Za-z._+-]+)/);
+		return { name: 'Concord (Rust)', version: m ? `v${m[1]}` : 'unknown' };
+	}
+	const m = match(out, /v([0-9A-Za-z._+-]+)/);
+	return { name: 'Mihomo Meta', version: m ? `v${m[1]}` : 'unknown' };
+}
+
+function get_router_lan_ip() {
+	const ubus = connect();
+	if (ubus) {
+		const st = ubus.call('network.interface.lan', 'status', {});
+		if (st && st['ipv4-address'] && length(st['ipv4-address']) > 0) {
+			return st['ipv4-address'][0].address;
+		}
+	}
+	const uci = cursor();
+	return uci.get('network', 'lan', 'ipaddr') ?? '192.168.1.1';
+}
+
+function list_array(val) {
+	if (type(val) == 'array') return val;
+	if (type(val) == 'string' && val != '') return [val];
+	return [];
+}
+
+function get_status() {
+	const uci = cursor();
+	const core = get_core_pid();
+	const ver = get_core_version();
+	const mem = get_sys_memory_kb();
+	const api_listen = uci.get('nikki', 'mixin', 'api_listen') ?? '0.0.0.0:9090';
+	const api_port = parse_port(api_listen, 9090);
+	const api_secret = uci.get('nikki', 'mixin', 'api_secret') ?? '';
+	const router_ip = get_router_lan_ip();
+
+	const profile_ref = uci.get('nikki', 'config', 'profile') ?? 'subscription:subscription';
+	let sub_sec = 'subscription';
+	if (substr(profile_ref, 0, 13) == 'subscription:') {
+		sub_sec = substr(profile_ref, 13);
+	}
+
+	const custom_rules = [];
+	uci.foreach('nikki', 'rule', (s) => {
+		push(custom_rules, {
+			id: s['.name'],
+			enabled: s.enabled == '1',
+			type: s.type ?? 'DOMAIN-SUFFIX',
+			matcher: s.matcher ?? '',
+			node: s.node ?? 'PROXY',
+			no_resolve: s.no_resolve == '1'
+		});
+	});
+
+	return {
+		enabled: uci.get('nikki', 'config', 'enabled') == '1',
+		running: core.pid > 0,
+		pid: core.pid,
+		core_bin: core.bin,
+		core_name: ver.name,
+		core_version: ver.version,
+		uptime_sec: get_core_uptime_sec(core.pid),
+		router_ip: router_ip,
+		api_port: api_port,
+		api_secret: api_secret,
+		mode: uci.get('nikki', 'mixin', 'mode') ?? 'rule',
+		start_delay: int(uci.get('nikki', 'config', 'start_delay') ?? 5),
+		tcp_mode: uci.get('nikki', 'proxy', 'tcp_mode') ?? 'redirect',
+		udp_mode: uci.get('nikki', 'proxy', 'udp_mode') ?? 'tun',
+		dns_mode: uci.get('nikki', 'mixin', 'dns_mode') ?? 'fake-ip',
+		ipv6: uci.get('nikki', 'mixin', 'ipv6') == '1',
+		lan_proxy: uci.get('nikki', 'proxy', 'lan_proxy') == '1',
+		allow_lan: uci.get('nikki', 'mixin', 'allow_lan') == '1',
+		redir_port: int(uci.get('nikki', 'mixin', 'redir_port') ?? 7891),
+		mixed_port: int(uci.get('nikki', 'mixin', 'mixed_port') ?? 7890),
+		rule_mixin_enabled: uci.get('nikki', 'mixin', 'rule') == '1',
+		subscription: {
+			section: sub_sec,
+			name: uci.get('nikki', sub_sec, 'name') ?? 'Default',
+			url: uci.get('nikki', sub_sec, 'url') ?? '',
+			update: uci.get('nikki', sub_sec, 'update') ?? '',
+			upload: uci.get('nikki', sub_sec, 'upload') ?? '',
+			download: uci.get('nikki', sub_sec, 'download') ?? '',
+			used: uci.get('nikki', sub_sec, 'used') ?? '',
+			total: uci.get('nikki', sub_sec, 'total') ?? '',
+			expire: uci.get('nikki', sub_sec, 'expire') ?? ''
+		},
+		memory: {
+			core_rss_kb: get_core_rss_kb(core.pid),
+			sys_total_kb: mem.total_kb,
+			sys_used_kb: mem.used_kb,
+			sys_avail_kb: mem.avail_kb
+		},
+		reserved_ips: list_array(uci.get('nikki', 'proxy', 'reserved_ip')),
+		custom_rules: custom_rules
+	};
+}
+
+function reload_nikki_async() {
+	system('/bin/sh -c "(/etc/init.d/nikki restart >/dev/null 2>&1) &"');
+}
+
+// Auto-add proxy server IPv4s from the active subscription into reserved_ip
+// so LAN devices running FlClash desktop/mobile never collide with router sniffing.
+function sync_subscription_server_ips(sec) {
+	const file = `/etc/nikki/subscriptions/${sec}.yaml`;
+	if (!access(file, 'r')) return;
+	const raw = read_cmd(`yq -M '.proxies[].server // ""' "${file}" 2>/dev/null`);
+	if (raw == '') return;
+	const uci = cursor();
+	const current = list_array(uci.get('nikki', 'proxy', 'reserved_ip'));
+	const seen = {};
+	for (let item in current) seen[item] = true;
+	let added = false;
+	for (let line in split(raw, '\n')) {
+		const ip = trim(line);
+		if (match(ip, /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/)) {
+			const cidr = `${ip}/32`;
+			if (!seen[ip] && !seen[cidr]) {
+				push(current, cidr);
+				seen[cidr] = true;
+				added = true;
+			}
+		}
+	}
+	if (added) {
+		uci.set('nikki', 'proxy', 'reserved_ip', current);
+		uci.commit('nikki');
+	}
+}
+
+const methods = {
+	status: {
+		call: function() {
+			return get_status();
+		}
+	},
+	toggle: {
+		args: { enabled: true },
+		call: function(req) {
+			const enabled = req.args?.enabled ? '1' : '0';
+			const uci = cursor();
+			uci.set('nikki', 'config', 'enabled', enabled);
+			uci.commit('nikki');
+			if (enabled == '1') {
+				system('/bin/sh -c "(/etc/init.d/nikki enable && /etc/init.d/nikki start) >/dev/null 2>&1 &"');
+			} else {
+				system('/bin/sh -c "(/etc/init.d/nikki stop) >/dev/null 2>&1 &"');
+			}
+			return { ok: true, enabled: enabled == '1' };
+		}
+	},
+	restart: {
+		call: function() {
+			reload_nikki_async();
+			return { ok: true };
+		}
+	},
+	set_switch: {
+		args: { key: '', value: '' },
+		call: function(req) {
+			const key = req.args?.key ?? '';
+			const val = `${req.args?.value ?? ''}`;
+			const uci = cursor();
+
+			if (key == 'tcp_mode' && (val == 'redirect' || val == 'tproxy' || val == 'tun')) {
+				uci.set('nikki', 'proxy', 'tcp_mode', val);
+			} else if (key == 'udp_mode' && (val == 'tun' || val == 'tproxy')) {
+				uci.set('nikki', 'proxy', 'udp_mode', val);
+			} else if (key == 'dns_mode' && (val == 'fake-ip' || val == 'redir-host')) {
+				uci.set('nikki', 'mixin', 'dns_mode', val);
+			} else if (key == 'lan_proxy' && (val == '0' || val == '1')) {
+				uci.set('nikki', 'proxy', 'lan_proxy', val);
+			} else if (key == 'allow_lan' && (val == '0' || val == '1')) {
+				uci.set('nikki', 'mixin', 'allow_lan', val);
+			} else if (key == 'ipv6' && (val == '0' || val == '1')) {
+				uci.set('nikki', 'mixin', 'ipv6', val);
+				uci.set('nikki', 'mixin', 'dns_ipv6', val);
+				uci.set('nikki', 'proxy', 'ipv6_proxy', val);
+				uci.set('nikki', 'proxy', 'ipv6_dns_hijack', val);
+			} else if (key == 'start_delay') {
+				const d = int(val);
+				if (d < 0 || d > 120) return { ok: false, error: 'start_delay out of range' };
+				uci.set('nikki', 'config', 'start_delay', `${d}`);
+				uci.commit('nikki');
+				return { ok: true, reloaded: false };
+			} else if (key == 'mode' && (val == 'rule' || val == 'global' || val == 'direct')) {
+				uci.set('nikki', 'mixin', 'mode', val);
+				uci.commit('nikki');
+				return { ok: true, reloaded: false };
+			} else {
+				return { ok: false, error: 'invalid key or value' };
+			}
+
+			uci.commit('nikki');
+			reload_nikki_async();
+			return { ok: true, reloaded: true };
+		}
+	},
+	update_subscription: {
+		args: { section: 'subscription' },
+		call: function(req) {
+			const sec = req.args?.section ?? 'subscription';
+			if (!match(sec, /^[A-Za-z0-9_]+$/)) {
+				return { ok: false, error: 'invalid section' };
+			}
+			const rc = system(['/etc/init.d/nikki', 'update_subscription', sec]);
+			if (rc == 0) {
+				sync_subscription_server_ips(sec);
+				reload_nikki_async();
+			}
+			return { ok: rc == 0 };
+		}
+	},
+	save_subscription: {
+		args: { section: 'subscription', name: '', url: '', auto_start: true },
+		call: function(req) {
+			const sec = req.args?.section ?? 'subscription';
+			const name = trim(req.args?.name ?? '');
+			const url = trim(req.args?.url ?? '');
+			if (!match(sec, /^[A-Za-z0-9_]+$/) || !match(url, /^https?:\/\/.+/)) {
+				return { ok: false, error: 'invalid subscription url or section' };
+			}
+			const uci = cursor();
+			if (name != '') uci.set('nikki', sec, 'name', name);
+			uci.set('nikki', sec, 'url', url);
+			if (req.args?.auto_start) {
+				uci.set('nikki', 'config', 'enabled', '1');
+			}
+			uci.commit('nikki');
+			const rc = system(['/etc/init.d/nikki', 'update_subscription', sec]);
+			if (rc == 0) {
+				sync_subscription_server_ips(sec);
+				if (req.args?.auto_start) {
+					system(['/etc/init.d/nikki', 'enable']);
+				}
+				reload_nikki_async();
+			}
+			return { ok: rc == 0 };
+		}
+	},
+	logs: {
+		call: function() {
+			return {
+				app: read_cmd('tail -n 80 /var/log/nikki/app.log 2>/dev/null'),
+				core: read_cmd('tail -n 80 /var/log/nikki/core.log 2>/dev/null')
+			};
+		}
+	},
+	save_rules: {
+		args: { enabled: true, rules: [] },
+		call: function(req) {
+			const uci = cursor();
+			const rules = type(req.args?.rules) == 'array' ? req.args.rules : [];
+			const allowed_types = {
+				'DOMAIN': true, 'DOMAIN-SUFFIX': true, 'DOMAIN-KEYWORD': true,
+				'IP-CIDR': true, 'GEOSITE': true, 'GEOIP': true, 'DST-PORT': true
+			};
+
+			// Remove existing custom rule sections
+			const existing = [];
+			uci.foreach('nikki', 'rule', (s) => push(existing, s['.name']));
+			for (let id in existing) {
+				uci.delete('nikki', id);
+			}
+
+			let valid_count = 0;
+			for (let r in rules) {
+				const rtype = `${r.type ?? ''}`;
+				const rmatch = trim(`${r.matcher ?? ''}`);
+				const rnode = trim(`${r.node ?? 'PROXY'}`);
+				if (!allowed_types[rtype] || rmatch == '' || rnode == '') continue;
+				const sid = uci.add('nikki', 'rule');
+				uci.set('nikki', sid, 'enabled', r.enabled === false ? '0' : '1');
+				uci.set('nikki', sid, 'type', rtype);
+				uci.set('nikki', sid, 'matcher', rmatch);
+				uci.set('nikki', sid, 'node', rnode);
+				uci.set('nikki', sid, 'no_resolve', r.no_resolve ? '1' : '0');
+				valid_count++;
+			}
+
+			uci.set('nikki', 'mixin', 'rule', (req.args?.enabled && valid_count > 0) ? '1' : '0');
+			uci.commit('nikki');
+			reload_nikki_async();
+			return { ok: true, count: valid_count };
+		}
+	},
+	save_reserved_ips: {
+		args: { ips: [] },
+		call: function(req) {
+			const ips = type(req.args?.ips) == 'array' ? req.args.ips : [];
+			const clean = [];
+			for (let ip in ips) {
+				const s = trim(`${ip}`);
+				if (match(s, /^[0-9]{1,3}(\.[0-9]{1,3}){3}(\/[0-9]{1,2})?$/)) {
+					push(clean, s);
+				}
+			}
+			if (length(clean) == 0) {
+				return { ok: false, error: 'empty ip list' };
+			}
+			const uci = cursor();
+			uci.set('nikki', 'proxy', 'reserved_ip', clean);
+			uci.commit('nikki');
+			reload_nikki_async();
+			return { ok: true, count: length(clean) };
+		}
+	},
+	exit_info: {
+		call: function() {
+			// Query geo/org info via proxy path directly from OpenWrt (avoids browser CORS)
+			const raw = read_cmd('curl -sS --max-time 5 "http://ip-api.com/json/?fields=status,country,countryCode,city,isp,org,as,query" 2>/dev/null');
+			let info = null;
+			try {
+				info = json(raw);
+			} catch (e) {
+				info = null;
+			}
+			if (!info || info.status != 'success') {
+				const ip = read_cmd('curl -sS --max-time 4 https://api.ipify.org 2>/dev/null');
+				return {
+					ok: ip != '',
+					ip: ip,
+					country: '',
+					countryCode: '',
+					city: '',
+					org: '',
+					isp: ''
+				};
+			}
+			return {
+				ok: true,
+				ip: info.query ?? '',
+				country: info.country ?? '',
+				countryCode: info.countryCode ?? '',
+				city: info.city ?? '',
+				org: info.org || info.isp || '',
+				isp: info.isp ?? ''
+			};
+		}
+	},
+	probe_services: {
+		call: function() {
+			const cmd = [
+				'(',
+				'curl -sS --max-time 4 -o /dev/null -w "google %{http_code} %{time_total}\\n" "https://www.google.com/generate_204" 2>/dev/null &',
+				'curl -sS --max-time 4 -o /dev/null -w "github %{http_code} %{time_total}\\n" "https://github.com/favicon.ico" 2>/dev/null &',
+				'curl -sS --max-time 4 -o /dev/null -w "youtube %{http_code} %{time_total}\\n" "https://www.youtube.com/generate_204" 2>/dev/null &',
+				'curl -sS --max-time 4 -o /dev/null -w "chatgpt %{http_code} %{time_total}\\n" "https://api.openai.com" 2>/dev/null &',
+				'wait',
+				')'
+			];
+			const out = read_cmd(join(' ', cmd));
+			const labels = { google: 'Google', github: 'GitHub', youtube: 'YouTube', chatgpt: 'ChatGPT' };
+			const by_id = {};
+			for (let line in split(out, '\n')) {
+				const parts = split(trim(line), ' ');
+				if (length(parts) >= 3) {
+					const id = parts[0];
+					const code = int(parts[1]);
+					const ms = int((+parts[2]) * 1000);
+					by_id[id] = { id: id, name: labels[id] ?? id, ok: code >= 200 && code < 500, code: code, ms: ms };
+				}
+			}
+			const results = [];
+			for (let id in ['google', 'github', 'youtube', 'chatgpt']) {
+				push(results, by_id[id] ?? { id: id, name: labels[id], ok: false, code: 0, ms: 0 });
+			}
+			return { results: results };
+		}
+	}
+};
+
+return { 'luci.flclash': methods };

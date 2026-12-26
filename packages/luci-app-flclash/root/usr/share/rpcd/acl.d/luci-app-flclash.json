@@ -1,0 +1,19 @@
+{
+	"luci-app-flclash": {
+		"description": "Grant access to OpenWrt-FlClash embedded dashboard procedures",
+		"read": {
+			"uci": [ "nikki", "network" ],
+			"ubus": {
+				"luci.flclash": [ "*" ],
+				"luci.nikki": [ "*" ],
+				"rc": [ "*" ]
+			}
+		},
+		"write": {
+			"uci": [ "nikki" ],
+			"ubus": {
+				"luci.flclash": [ "*" ]
+			}
+		}
+	}
+}

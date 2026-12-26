@@ -1,0 +1,14 @@
+{
+	"admin/services/flclash": {
+		"title": "FlClash",
+		"order": 5,
+		"action": {
+			"type": "view",
+			"path": "flclash/app"
+		},
+		"depends": {
+			"acl": [ "luci-app-flclash" ],
+			"uci": { "nikki": true }
+		}
+	}
+}

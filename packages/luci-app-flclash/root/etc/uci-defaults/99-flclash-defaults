@@ -1,0 +1,109 @@
+#!/bin/sh
+# First-install sensible defaults for OpenWrt-FlClash (only runs when nikki still has factory placeholder URL).
+# Never clobbers an already configured router.
+
+CURRENT_URL="$(uci -q get nikki.subscription.url || true)"
+if [ "$CURRENT_URL" != "http://example.com/default.yaml" ] && [ -n "$CURRENT_URL" ]; then
+	exit 0
+fi
+
+uci batch <<-EOF
+	set nikki.config.start_delay='5'
+	set nikki.config.test_profile='1'
+	set nikki.subscription.name='Default'
+	set nikki.subscription.prefer='local'
+	set nikki.subscription.user_agent='clash.meta'
+
+	set nikki.mixin.log_level='warning'
+	set nikki.mixin.mode='rule'
+	set nikki.mixin.ipv6='0'
+	set nikki.mixin.unify_delay='1'
+	set nikki.mixin.tcp_concurrent='1'
+	set nikki.mixin.api_listen='0.0.0.0:9090'
+	set nikki.mixin.allow_lan='1'
+	set nikki.mixin.ui_path='ui'
+
+	set nikki.mixin.dns_enabled='1'
+	set nikki.mixin.dns_cache_algorithm='arc'
+	set nikki.mixin.dns_listen='0.0.0.0:1053'
+	set nikki.mixin.dns_ipv6='0'
+	set nikki.mixin.dns_mode='fake-ip'
+	set nikki.mixin.fake_ip_range='198.18.0.1/16'
+	set nikki.mixin.fake_ip_cache='1'
+	set nikki.mixin.fake_ip_filter='1'
+	set nikki.mixin.fake_ip_filter_mode='blacklist'
+	set nikki.mixin.dns_respect_rules='1'
+	set nikki.mixin.dns_system_hosts='1'
+	set nikki.mixin.dns_hosts='1'
+	set nikki.mixin.dns_nameserver='1'
+	set nikki.mixin.dns_nameserver_policy='1'
+	set nikki.mixin.dns_direct_nameserver_follow_policy='0'
+
+	set nikki.mixin.sniffer='1'
+	set nikki.mixin.sniffer_sniff_dns_mapping='1'
+	set nikki.mixin.sniffer_sniff_pure_ip='1'
+	set nikki.mixin.sniffer_sniff='1'
+	set nikki.mixin.sniffer_ignore_domain_name='1'
+
+	set nikki.mixin.geodata_loader='standard'
+	set nikki.mixin.geox_auto_update='1'
+	set nikki.mixin.geox_update_interval='72'
+
+	set nikki.proxy.enabled='1'
+	set nikki.proxy.tcp_mode='redirect'
+	set nikki.proxy.udp_mode='tun'
+	set nikki.proxy.ipv4_dns_hijack='1'
+	set nikki.proxy.ipv6_dns_hijack='0'
+	set nikki.proxy.ipv4_proxy='1'
+	set nikki.proxy.ipv6_proxy='0'
+	set nikki.proxy.lan_proxy='1'
+	set nikki.proxy.router_proxy='1'
+EOF
+
+# Populate clean fake-ip-filter list
+uci -q delete nikki.mixin.fake_ip_filters || true
+for f in \
+	"*.lan" "*.local" "*.home" "*.home.arpa" "geosite:private" \
+	"time.*.com" "time.*.gov" "time.*.edu.cn" "time.*.apple.com" \
+	"ntp.*.com" "*.ntp.org.cn" \
+	"*.msftconnecttest.com" "*.msftncsi.com" \
+	"captive.apple.com" "connectivitycheck.gstatic.com" \
+	"connectivitycheck.platform.hicloud.com" "connect.rom.miui.com" \
+	"stun.*.*" "stun.*.*.*" "+.stun.*.*" "+.stun.*.*.*" \
+	"localhost.ptlogin2.qq.com" "localhost.sec.qq.com" "lens.l.google.com"
+do
+	uci add_list nikki.mixin.fake_ip_filters="$f"
+done
+
+uci -q delete nikki.mixin.sniffer_ignore_domain_names || true
+for d in "Mijia Cloud" "dlg.io.mi.com" "+.push.apple.com"; do
+	uci add_list nikki.mixin.sniffer_ignore_domain_names="$d"
+done
+
+# Ensure all required nameservers are enabled when respect-rules=1
+for idx in 0 1 2 3; do
+	uci -q set nikki.@nameserver[$idx].enabled='1' || true
+done
+
+# Configure clean split nameserver policies
+while uci -q delete nikki.@nameserver_policy[0]; do :; done
+
+sec="$(uci add nikki nameserver_policy)"
+uci set "nikki.$sec.enabled=1"
+uci set "nikki.$sec.matcher=geosite:private"
+uci add_list "nikki.$sec.nameserver=127.0.0.1"
+
+sec="$(uci add nikki nameserver_policy)"
+uci set "nikki.$sec.enabled=1"
+uci set "nikki.$sec.matcher=geosite:category-ai-!cn,google,telegram,geolocation-!cn"
+uci add_list "nikki.$sec.nameserver=https://1.1.1.1/dns-query"
+uci add_list "nikki.$sec.nameserver=https://8.8.8.8/dns-query"
+
+sec="$(uci add nikki nameserver_policy)"
+uci set "nikki.$sec.enabled=1"
+uci set "nikki.$sec.matcher=geosite:cn,apple-cn"
+uci add_list "nikki.$sec.nameserver=https://223.5.5.5/dns-query"
+uci add_list "nikki.$sec.nameserver=https://223.6.6.6/dns-query"
+
+uci commit nikki
+exit 0

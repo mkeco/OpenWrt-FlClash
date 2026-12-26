@@ -1,0 +1,15 @@
+# Dependencies & builds
+node_modules/
+webui/dist/
+dist/
+build/
+*.apk
+*.ipk
+*.tar.gz
+*.tmp
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.log
